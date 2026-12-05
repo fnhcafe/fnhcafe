@@ -16,12 +16,13 @@
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import { getFirestore, collection, query, orderBy, onSnapshot, where, writeBatch, serverTimestamp, doc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { getFirestore, collection, query, orderBy, onSnapshot, where, writeBatch, serverTimestamp, doc, getDocs, limit, startAfter, Timestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig } from "./firebase-config.js";
 const app = initializeApp(firebaseConfig), auth = getAuth(app), db = getFirestore(app);
 const root = document.getElementById("app");
 const esc = s => { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; };
 let unsub = null, unsub2 = null, first = true, items = [], tmap = {};
+let listenDay = "", cutoffMs = 0, older = [], olderLast = null, olderDone = false, olderBusy = false;
 
 function loginView() {
   if (unsub) { unsub(); unsub = null; }
@@ -80,15 +81,57 @@ function tick() {
   });
 }
 
-function exportCsv() {
-  const rows = [["الاسم", "الجوال", "العدد", "وقت التسجيل", "الحالة"]].concat(items.map(e => [e.name, e.phone, e.count, fmt(e.createdAt), (isDone(e) || isStale(e)) ? label(e) : "ينتظر"]));
+async function exportCsv() {
+  if (!confirm("سيتم تحميل كل سجل الزبائن وتصديره كملف Excel. متابعة؟")) return;
+  let all;
+  try {
+    const snap = await getDocs(query(collection(db, "waitlist"), orderBy("createdAt")));
+    all = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (err) { alert("تعذّر تحميل السجل للتصدير."); return; }
+  const rows = [["الاسم", "الجوال", "العدد", "رقم الدور", "وقت التسجيل", "الحالة"]].concat(all.map(e => [e.name, e.phone, e.count, e.ticket || "", fmt(e.createdAt), (isDone(e) || isStale(e)) ? label(e) : "ينتظر"]));
   const csv = "\uFEFF" + rows.map(r => r.map(v => '"' + String(v == null ? "" : v).replace(/"/g, '""') + '"').join(",")).join("\n");
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
   a.download = "fnh-customers.csv"; document.body.appendChild(a); a.click(); a.remove();
 }
 
+async function loadOlder() {
+  if (olderBusy) return; olderBusy = true;
+  try {
+    const base = [collection(db, "waitlist"), where("createdAt", "<", Timestamp.fromMillis(cutoffMs)), orderBy("createdAt", "desc")];
+    const q = olderLast ? query(...base, startAfter(olderLast), limit(50)) : query(...base, limit(50));
+    const snap = await getDocs(q);
+    snap.docs.forEach(d => older.push({ id: d.id, ...d.data() }));
+    if (snap.docs.length) olderLast = snap.docs[snap.docs.length - 1];
+    if (snap.docs.length < 50) olderDone = true;
+  } catch (err) { alert("تعذّر تحميل السجل الأقدم."); }
+  olderBusy = false; render();
+}
+
+const dayStartMs = key => Date.UTC(+key.slice(0, 4), +key.slice(4, 6) - 1, +key.slice(6, 8)) - 3600e3;
+
+function startListeners() {
+  if (unsub) { unsub(); unsub = null; }
+  if (unsub2) { unsub2(); unsub2 = null; }
+  listenDay = dayOf(Date.now());
+  const y = dayOf(Date.now() - 86400e3);
+  cutoffMs = dayStartMs(y);
+  older = []; olderLast = null; olderDone = false;
+  unsub2 = onSnapshot(query(collection(db, "tickets"), where("day", "in", [listenDay, y])), snap => {
+    tmap = {}; snap.docs.forEach(d => { if (d.data().status === "selfcancel") tmap[d.id] = true; });
+    syncSelf(); render();
+  }, () => {});
+  unsub = onSnapshot(query(collection(db, "waitlist"), where("createdAt", ">=", Timestamp.fromMillis(cutoffMs)), orderBy("createdAt")), snap => {
+    if (!first && snap.docChanges().some(c => c.type === "added" && !c.doc.metadata.hasPendingWrites)) beep();
+    first = false;
+    items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    syncSelf();
+    render();
+  }, () => { root.innerHTML = '<p class="err">لا يمكن قراءة القائمة. تأكد أن قواعد Firestore منشورة.</p>'; });
+}
+
 function render() {
+  const wasOpen = [...root.querySelectorAll("details")].map(d => d.open);
   const waiting = items.filter(e => !isDone(e) && !isStale(e));
   const stamp = x => x.doneAt ? x.doneAt.toMillis() : (x.createdAt ? x.createdAt.toMillis() : 0);
   const done = items.filter(e => isDone(e) || isStale(e)).sort((a, b) => stamp(b) - stamp(a));
@@ -106,18 +149,21 @@ function render() {
       (e.calledAt ? '<div class="err" data-cd="' + e.id + '" style="font-weight:700"></div>' : '') +
       '<div class="a" style="flex-wrap:wrap">' + btns + '</div></div>');
   });
-  let hist = '<div class="c"><details><summary>سجل الزبائن (' + done.length + ')</summary>';
-  if (!done.length) hist += '<p class="m">لا يوجد سجل بعد. الزبون يُنقل هنا عند الضغط على "تم" أو إلغاء الحجز.</p>';
-  done.slice(0, 100).forEach(e => {
+  let hist = '<div class="c"><details><summary>سجل الزبائن (' + (done.length + older.length) + (olderDone ? '' : '+') + ')</summary>';
+  if (!done.length && !older.length) hist += '<p class="m">لا يوجد سجل بعد. الزبون يُنقل هنا عند الضغط على "تم" أو إلغاء الحجز.</p>';
+  done.slice(0, 100).concat(older).forEach(e => {
     hist += '<div style="padding:10px 0;border-top:1px solid var(--bd)"><b>' + esc(e.name) + '</b> <span class="m">(' + e.count + ') - ' + label(e) + '</span><div class="m" dir="ltr" style="text-align:right">+' + esc(e.phone) + '</div><div class="m">' + fmt(e.createdAt) + '</div>' +
       '<a class="m" href="https://wa.me/' + e.phone + '" target="_blank" rel="noopener">واتساب</a></div>';
   });
+  if (!olderDone) hist += '<button class="b o" id="more">' + (olderBusy ? 'جاري التحميل...' : 'تحميل السجل الأقدم') + '</button>';
   hist += '<button class="b o" id="csv">تصدير كل الزبائن (Excel)</button></details></div>';
   h.push(hist);
   h.push('<div class="c"><details><summary>باركود الزبائن</summary><div id="qr"></div><p class="m">اطبعه وعلّقه خارج المحل.</p></details></div>');
   root.innerHTML = h.join("");
+  root.querySelectorAll("details").forEach((d, i) => { if (wasOpen[i]) d.open = true; });
   document.getElementById("out").onclick = () => signOut(auth);
   document.getElementById("csv").onclick = exportCsv;
+  const mo = document.getElementById("more"); if (mo) mo.onclick = loadOlder;
   root.querySelectorAll("[data-d]").forEach(b => b.onclick = () => save(b.dataset.d, { status: "done", doneAt: serverTimestamp() }, { status: "done" }).catch(() => {}));
   root.querySelectorAll("[data-x]").forEach(b => b.onclick = () => { if (confirm("إلغاء هذا الحجز؟")) cancelBooking(b.dataset.x); });
   root.querySelectorAll("[data-c]").forEach(a => a.onclick = () => { (() => { const t = Date.now(); return save(a.dataset.c, { calledAt: t }, { status: "called", calledAt: t }); })().catch(() => {}); });
@@ -136,20 +182,14 @@ function beep() {
 
 onAuthStateChanged(auth, user => {
   if (!user) return loginView();
-  unsub2 = onSnapshot(query(collection(db, "tickets"), where("status", "==", "selfcancel")), snap => {
-    tmap = {}; snap.docs.forEach(d => { tmap[d.id] = true; });
-    syncSelf(); render();
-  }, () => {});
-  unsub = onSnapshot(query(collection(db, "waitlist"), orderBy("createdAt")), snap => {
-    if (!first && snap.docChanges().some(c => c.type === "added" && !c.doc.metadata.hasPendingWrites)) beep();
-    first = false;
-    items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    syncSelf();
-    render();
-  }, () => { root.innerHTML = '<p class="err">لا يمكن قراءة القائمة. تأكد أن قواعد Firestore منشورة.</p>'; });
+  first = true; startListeners();
 });
 setInterval(tick, 1000);
-setInterval(() => { if (auth.currentUser && items.length) render(); }, 60000);
+setInterval(() => {
+  if (!auth.currentUser) return;
+  if (listenDay && dayOf(Date.now()) !== listenDay) { first = true; startListeners(); return; }
+  if (items.length) render();
+}, 60000);
 </script>
 </body>
 </html>
