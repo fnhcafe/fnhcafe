@@ -16,7 +16,7 @@
   <p class="s">سجّل في قائمة الانتظار وسنتواصل معك عند جاهزية طاولتك</p>
   <div class="c frame" id="box">
     <label for="nm">الاسم</label><input id="nm" autocomplete="name">
-    <label for="ph">رقم الجوال</label><input id="ph" type="tel" inputmode="tel" placeholder="05XXXXXXXX" autocomplete="tel">
+    <label for="ph">رقم الجوال</label><input id="ph" type="tel" inputmode="tel" placeholder="5XXXXXXXX" autocomplete="tel">
     <label for="ct">عدد الأشخاص</label><input id="ct" type="number" inputmode="numeric" min="1" max="30" value="2">
     <div class="err" id="er"></div>
     <button class="b" id="go">تسجيل</button>
@@ -28,7 +28,15 @@ import { getFirestore, collection, doc, runTransaction, writeBatch, serverTimest
 import { firebaseConfig, PLACE_NAME } from "./firebase-config.js";
 document.getElementById("ttl").textContent = PLACE_NAME;
 const db = getFirestore(initializeApp(firebaseConfig));
-const norm = p => { p = (p||"").replace(/[^\d]/g,"").replace(/^00/,""); if (/^05\d{8}$/.test(p)) p = "966"+p.slice(1); return p; };
+// يقبل: 0512345678 أو 512345678 أو 966512345678 أو +966512345678 أو 00966512345678 أو 9660512345678
+const norm = p => {
+  p = (p || "").replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/[^\d]/g, "").replace(/^00/, "");
+  if (/^05\d{8}$/.test(p)) return "966" + p.slice(1);   // 05xxxxxxxx
+  if (/^5\d{8}$/.test(p)) return "966" + p;             // 5xxxxxxxx (بدون صفر)
+  if (/^9660\d{9}$/.test(p)) return "966" + p.slice(4); // 966 ثم صفر زائد
+  return p;
+};
+const validPhone = p => /^9665\d{8}$/.test(p) || (!p.startsWith("966") && /^\d{10,15}$/.test(p));
 const $ = id => document.getElementById(id);
 const KEY = "fnh_ticket_v3";
 const GRACE = 5 * 60 * 1000;
@@ -109,7 +117,7 @@ function track(day, n, secret) {
 $("go").onclick = async () => {
   const name = $("nm").value.trim(), phone = norm($("ph").value), count = parseInt($("ct").value,10);
   if (!name) return $("er").textContent = "اكتب الاسم";
-  if (phone.length < 9 || phone.length > 15) return $("er").textContent = "رقم الجوال غير صحيح";
+  if (!validPhone(phone)) return $("er").textContent = "رقم الجوال غير صحيح. اكتبه مثل 0512345678 أو 512345678";
   if (!count || count < 1 || count > 30) return $("er").textContent = "اكتب عدد الأشخاص (من 1 إلى 30)";
   $("er").textContent = ""; $("go").disabled = true;
   const day = dayOf(Date.now()), secret = rand();
